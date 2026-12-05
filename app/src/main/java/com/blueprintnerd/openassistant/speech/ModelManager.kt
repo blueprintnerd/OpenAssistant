@@ -34,11 +34,11 @@ enum class ModelKind(
     ),
     ASR(
         id = "asr",
-        title = "Speech-to-Text (Zipformer EN)",
-        subtitle = "Streaming on-device English speech recognition with endpoint detection",
-        sizeLabel = "103 MB",
-        archiveUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-en-20M-2023-02-17-mobile.tar.bz2",
-        extractedDirName = "sherpa-onnx-streaming-zipformer-en-20M-2023-02-17-mobile",
+        title = "Speech-to-Text (Whisper EN)",
+        subtitle = "High-accuracy on-device English speech recognition (OpenAI Whisper tiny.en)",
+        sizeLabel = "112 MB",
+        archiveUrl = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-whisper-tiny.en.tar.bz2",
+        extractedDirName = "sherpa-onnx-whisper-tiny.en",
     ),
     TTS(
         id = "tts",
@@ -91,10 +91,9 @@ class ModelManager(context: Context) {
                 findFile(dir, "decoder", ".onnx") != null &&
                 findFile(dir, "joiner", ".onnx") != null &&
                 File(dir, "tokens.txt").exists()
-            ModelKind.ASR -> findFile(dir, "encoder", ".onnx") != null &&
-                findFile(dir, "decoder", ".onnx") != null &&
-                findFile(dir, "joiner", ".onnx") != null &&
-                File(dir, "tokens.txt").exists()
+            ModelKind.ASR -> findFileContaining(dir, "encoder", ".onnx") != null &&
+                findFileContaining(dir, "decoder", ".onnx") != null &&
+                findFileContaining(dir, "tokens", ".txt") != null
             ModelKind.TTS -> dir.listFiles()?.any { it.name.endsWith(".onnx") } == true &&
                 File(dir, "tokens.txt").exists()
         }
@@ -103,6 +102,17 @@ class ModelManager(context: Context) {
     fun findFile(dir: File, prefix: String, suffix: String, preferInt8: Boolean = true): File? {
         val files = dir.listFiles()?.filter {
             it.isFile && it.name.startsWith(prefix) && it.name.endsWith(suffix)
+        }.orEmpty()
+        return if (preferInt8) {
+            files.firstOrNull { it.name.contains("int8") } ?: files.firstOrNull()
+        } else {
+            files.firstOrNull { !it.name.contains("int8") } ?: files.firstOrNull()
+        }
+    }
+
+    fun findFileContaining(dir: File, keyword: String, suffix: String, preferInt8: Boolean = true): File? {
+        val files = dir.listFiles()?.filter {
+            it.isFile && it.name.contains(keyword) && it.name.endsWith(suffix)
         }.orEmpty()
         return if (preferInt8) {
             files.firstOrNull { it.name.contains("int8") } ?: files.firstOrNull()

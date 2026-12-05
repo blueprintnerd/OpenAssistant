@@ -148,7 +148,7 @@ class SherpaWakeWordEngine(
 
                 if (audioRecord == null) {
                     val rec = AudioRecord(
-                        MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                        MediaRecorder.AudioSource.MIC,
                         SAMPLE_RATE,
                         AudioFormat.CHANNEL_IN_MONO,
                         AudioFormat.ENCODING_PCM_16BIT,
@@ -165,7 +165,7 @@ class SherpaWakeWordEngine(
 
                 val read = audioRecord?.read(buffer, 0, buffer.size) ?: -1
                 if (read > 0) {
-                    val floats = FloatArray(read) { i -> buffer[i] / 32768.0f }
+                    val floats = FloatArray(read) { i -> ((buffer[i] / 32768.0f) * 2.5f).coerceIn(-1.0f, 1.0f) }
                     kwsStream.acceptWaveform(floats, SAMPLE_RATE)
                     while (kws.isReady(kwsStream)) {
                         kws.decode(kwsStream)

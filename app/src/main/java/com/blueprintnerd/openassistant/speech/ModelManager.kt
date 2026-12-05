@@ -100,11 +100,15 @@ class ModelManager(context: Context) {
         }
     }
 
-    fun findFile(dir: File, prefix: String, suffix: String): File? {
+    fun findFile(dir: File, prefix: String, suffix: String, preferInt8: Boolean = true): File? {
         val files = dir.listFiles()?.filter {
             it.isFile && it.name.startsWith(prefix) && it.name.endsWith(suffix)
         }.orEmpty()
-        return files.firstOrNull { it.name.contains("int8") } ?: files.firstOrNull()
+        return if (preferInt8) {
+            files.firstOrNull { it.name.contains("int8") } ?: files.firstOrNull()
+        } else {
+            files.firstOrNull { !it.name.contains("int8") } ?: files.firstOrNull()
+        }
     }
 
     fun deleteModel(kind: ModelKind) {

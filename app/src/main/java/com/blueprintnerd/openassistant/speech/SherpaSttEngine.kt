@@ -4,6 +4,8 @@ import android.annotation.SuppressLint
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.util.Log
 import com.k2fsa.sherpa.onnx.EndpointConfig
 import com.k2fsa.sherpa.onnx.EndpointRule
@@ -51,9 +53,10 @@ class SherpaSttEngine(
         }
 
         val dir = modelManager.getModelDir(ModelKind.ASR)
-        val encoder = modelManager.findFile(dir, "encoder", ".onnx")
-        val decoder = modelManager.findFile(dir, "decoder", ".onnx")
-        val joiner = modelManager.findFile(dir, "joiner", ".onnx")
+        // Prefer full-precision encoder for much higher accuracy on quiet/noisy speech
+        val encoder = modelManager.findFile(dir, "encoder", ".onnx", preferInt8 = false)
+        val decoder = modelManager.findFile(dir, "decoder", ".onnx", preferInt8 = false)
+        val joiner = modelManager.findFile(dir, "joiner", ".onnx", preferInt8 = false)
         val tokens = File(dir, "tokens.txt").takeIf { it.exists() }
         if (encoder == null || decoder == null || joiner == null || tokens == null) {
             lastInitError = "Voice Pack files are incomplete. Try re-downloading in Settings."
@@ -75,9 +78,9 @@ class SherpaSttEngine(
                 modelType = "",
             ),
             endpointConfig = EndpointConfig(
-                rule1 = EndpointRule(mustContainNonSilence = false, minTrailingSilence = 3.2f, minUtteranceLength = 0f),
-                rule2 = EndpointRule(mustContainNonSilence = true, minTrailingSilence = 1.2f, minUtteranceLength = 0f),
-                rule3 = EndpointRule(mustContainNonSilence = false, minTrailingSilence = 0f, minUtteranceLength = 15f),
+                rule1 = EndpointRule(mustContainNonSilence = false, minTrailingSilence = 4.5f, minUtteranceLength = 0f),
+                rule2 = EndpointRule(mustContainNonSilence = true, minTrailingSilence = 1.6f, minUtteranceLength = 0f),
+                rule3 = EndpointRule(mustContainNonSilence = false, minTrailingSilence = 0f, minUtteranceLength = 20f),
             ),
             enableEndpoint = true,
             decodingMethod = "greedy_search",
@@ -101,7 +104,7 @@ class SherpaSttEngine(
 
     @SuppressLint("MissingPermission")
     suspend fun listenOnce(
-        maxDurationMs: Long = 12_000L,
+        maxDurationMs: Long = 14_000L,
         waitForMicReleaseMs: Long = 0L,
         callbacks: SttCallbacks,
     ) = withContext(Dispatchers.IO) {
@@ -118,6 +121,8 @@ class SherpaSttEngine(
         }
 
         var audioRecord: AudioRecord? = null
+        var agc: AutomaticGainControl? = null
+        var ns: NoiseSuppressor? = null
         var stream: com.k2fsa.sherpa.onnx.OnlineStream? = null
 
         try {
@@ -128,8 +133,9 @@ class SherpaSttEngine(
             )
             val bufBytes = if (minBuf > 0) (minBuf * 2).coerceAtLeast(SAMPLE_RATE / 2) else SAMPLE_RATE
 
-            audioRecord = createAudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, bufBytes)
-                ?: createAudioRecord(MediaRecorder.AudioSource.MIC, bufBytes)
+            // Use MIC first (normal hardware gain + AGC); fall back to VOICE_RECOGNITION
+            audioRecord = createAudioRecord(MediaRecorder.AudioSource.MIC, bufBytes)
+                ?: createAudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, bufBytes)
 
             val activeRec = audioRecord
             if (activeRec == null || activeRec.state != AudioRecord.STATE_INITIALIZED) {
@@ -139,11 +145,21 @@ class SherpaSttEngine(
                 return@withContext
             }
 
+            // Enable hardware Automatic Gain Control & Noise Suppression when available
+            val sessionId = activeRec.audioSessionId
+            if (AutomaticGainControl.isAvailable()) {
+                agc = runCatching { AutomaticGainControl.create(sessionId)?.apply { enabled = true } }.getOrNull()
+            }
+            if (NoiseSuppressor.isAvailable()) {
+                ns = runCatching { NoiseSuppressor.create(sessionId)?.apply { enabled = true } }.getOrNull()
+            }
+
             stream = rec.createStream()
             val activeStream = stream
             val buffer = ShortArray(1600) // 100ms chunks
             val startMs = System.currentTimeMillis()
             var lastPartial = ""
+            var smoothGain = 2.0f
 
             activeRec.startRecording()
             while (currentCoroutineContext().isActive && !stopRequested) {
@@ -155,14 +171,22 @@ class SherpaSttEngine(
                     continue
                 }
 
-                var sumSq = 0.0
-                val floats = FloatArray(read) { i ->
-                    val v = buffer[i] / 32768.0f
-                    sumSq += v * v
-                    v
+                // Compute raw RMS and adapt software gain gently for quiet microphones
+                var rawSumSq = 0.0
+                for (i in 0 until read) {
+                    val v = buffer[i] / 32768.0
+                    rawSumSq += v * v
                 }
-                val rms = sqrt(sumSq / read).toFloat().coerceIn(0f, 1f)
-                val amp = (rms * 4.5f).coerceIn(0f, 1f)
+                val rawRms = sqrt(rawSumSq / read).toFloat()
+                if (rawRms > 0.004f) {
+                    val desired = (0.14f / rawRms).coerceIn(1.0f, 6.0f)
+                    smoothGain = smoothGain * 0.85f + desired * 0.15f
+                }
+
+                val floats = FloatArray(read) { i ->
+                    ((buffer[i] / 32768.0f) * smoothGain).coerceIn(-1.0f, 1.0f)
+                }
+                val amp = (rawRms * smoothGain * 3.5f).coerceIn(0f, 1f)
                 withContext(Dispatchers.Main) { callbacks.onAmplitude(amp) }
 
                 activeStream.acceptWaveform(floats, SAMPLE_RATE)
@@ -181,6 +205,8 @@ class SherpaSttEngine(
                 }
             }
 
+            // Feed 0.5s of tail silence so Zipformer flushes the final words cleanly
+            activeStream.acceptWaveform(FloatArray(SAMPLE_RATE / 2), SAMPLE_RATE)
             activeStream.inputFinished()
             while (rec.isReady(activeStream)) {
                 rec.decode(activeStream)
@@ -197,6 +223,8 @@ class SherpaSttEngine(
                 callbacks.onError(t.message ?: "Speech recognition error (${t::class.java.simpleName})")
             }
         } finally {
+            agc?.let { runCatching { it.release() } }
+            ns?.let { runCatching { it.release() } }
             audioRecord?.let {
                 runCatching { it.stop() }
                 runCatching { it.release() }

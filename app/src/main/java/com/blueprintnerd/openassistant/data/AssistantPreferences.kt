@@ -51,11 +51,11 @@ class AssistantPreferences(context: Context) : AssistantDataStore {
         set(value) = prefs.edit().putString(KEY_WAKE_WORDS, value.joinToString("\n")).apply()
 
     var wakeWordThreshold: Float
-        get() = prefs.getFloat(KEY_WAKE_THRESHOLD, 0.25f)
+        get() = prefs.getFloat(KEY_WAKE_THRESHOLD, 0.15f)
         set(value) = prefs.edit().putFloat(KEY_WAKE_THRESHOLD, value.coerceIn(0.05f, 0.95f)).apply()
 
     var wakeWordBoostScore: Float
-        get() = prefs.getFloat(KEY_WAKE_BOOST, 1.5f)
+        get() = prefs.getFloat(KEY_WAKE_BOOST, 2.0f)
         set(value) = prefs.edit().putFloat(KEY_WAKE_BOOST, value.coerceIn(0.5f, 4.0f)).apply()
 
     var chimeEnabled: Boolean

@@ -246,6 +246,7 @@ private fun GoogleAssistantOverlay(
         visible = true
         if (autoListen) {
             app.ttsEngine.playActivationChime()
+            delay(180)
             startListening()
         }
     }

@@ -99,6 +99,7 @@ import com.blueprintnerd.openassistant.ui.theme.AssistantBlue
 import com.blueprintnerd.openassistant.ui.theme.AssistantGreen
 import com.blueprintnerd.openassistant.ui.theme.OpenAssistantTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -162,6 +163,7 @@ private fun GoogleAssistantOverlay(
     var typedInput by remember { mutableStateOf("") }
     var response by remember { mutableStateOf<AssistantResponse?>(null) }
     var promptText by remember { mutableStateOf("Hi, how can I help?") }
+    var listenJob by remember { mutableStateOf<Job?>(null) }
     val focusRequester = remember { FocusRequester() }
 
     fun executeQuery(query: String, autoListenFollowUp: () -> Unit = {}) {
@@ -202,15 +204,20 @@ private fun GoogleAssistantOverlay(
             return
         }
         app.ttsEngine.stop()
+        val wakeWasRunning = app.wakeWordEngine.isRunning()
         app.wakeWordEngine.pause()
+        app.sttEngine.requestStop()
+        listenJob?.cancel()
+
         showKeyboard = false
         isListening = true
         transcript = ""
         response = null
         promptText = "Hi, how can I help?"
 
-        scope.launch {
+        listenJob = scope.launch {
             app.sttEngine.listenOnce(
+                waitForMicReleaseMs = if (wakeWasRunning) 180L else 0L,
                 callbacks = SttCallbacks(
                     onPartialResult = { partial -> transcript = partial },
                     onAmplitude = { amp -> amplitude = amp },

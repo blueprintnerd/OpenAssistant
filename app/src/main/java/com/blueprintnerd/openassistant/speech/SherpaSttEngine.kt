@@ -14,6 +14,7 @@ import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -33,6 +34,9 @@ class SherpaSttEngine(
     private var recognizer: OnlineRecognizer? = null
 
     @Volatile
+    private var lastInitError: String? = null
+
+    @Volatile
     private var stopRequested = false
 
     fun isModelReady(): Boolean = modelManager.isInstalled(ModelKind.ASR)
@@ -40,13 +44,21 @@ class SherpaSttEngine(
     @Synchronized
     private fun ensureRecognizer(): OnlineRecognizer? {
         recognizer?.let { return it }
-        if (!modelManager.isInstalled(ModelKind.ASR)) return null
+        lastInitError = null
+        if (!modelManager.isInstalled(ModelKind.ASR)) {
+            lastInitError = "Download the Voice Pack in OpenAssistant first."
+            return null
+        }
 
         val dir = modelManager.getModelDir(ModelKind.ASR)
-        val encoder = modelManager.findFile(dir, "encoder", ".onnx") ?: return null
-        val decoder = modelManager.findFile(dir, "decoder", ".onnx") ?: return null
-        val joiner = modelManager.findFile(dir, "joiner", ".onnx") ?: return null
-        val tokens = File(dir, "tokens.txt").takeIf { it.exists() } ?: return null
+        val encoder = modelManager.findFile(dir, "encoder", ".onnx")
+        val decoder = modelManager.findFile(dir, "decoder", ".onnx")
+        val joiner = modelManager.findFile(dir, "joiner", ".onnx")
+        val tokens = File(dir, "tokens.txt").takeIf { it.exists() }
+        if (encoder == null || decoder == null || joiner == null || tokens == null) {
+            lastInitError = "Voice Pack files are incomplete. Try re-downloading in Settings."
+            return null
+        }
 
         val config = OnlineRecognizerConfig(
             featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
@@ -60,7 +72,7 @@ class SherpaSttEngine(
                 numThreads = 2,
                 debug = false,
                 provider = "cpu",
-                modelType = "zipformer",
+                modelType = "",
             ),
             endpointConfig = EndpointConfig(
                 rule1 = EndpointRule(mustContainNonSilence = false, minTrailingSilence = 3.2f, minUtteranceLength = 0f),
@@ -76,8 +88,9 @@ class SherpaSttEngine(
             OnlineRecognizer(assetManager = null, config = config).also {
                 recognizer = it
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to initialize Sherpa OnlineRecognizer", e)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed to initialize Sherpa OnlineRecognizer", t)
+            lastInitError = "Voice engine error: ${t.message ?: t::class.java.simpleName}"
             null
         }
     }
@@ -89,47 +102,58 @@ class SherpaSttEngine(
     @SuppressLint("MissingPermission")
     suspend fun listenOnce(
         maxDurationMs: Long = 12_000L,
+        waitForMicReleaseMs: Long = 0L,
         callbacks: SttCallbacks,
     ) = withContext(Dispatchers.IO) {
         stopRequested = false
+        if (waitForMicReleaseMs > 0L) {
+            delay(waitForMicReleaseMs)
+        }
+
         val rec = ensureRecognizer()
         if (rec == null) {
-            callbacks.onError("On-device Speech-to-Text model is not downloaded yet. Open Models in OpenAssistant to download it.")
+            val err = lastInitError ?: "Voice Pack is not downloaded yet."
+            withContext(Dispatchers.Main) { callbacks.onError(err) }
             return@withContext
         }
 
-        val minBuf = AudioRecord.getMinBufferSize(
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-        ).coerceAtLeast(SAMPLE_RATE / 5)
-
-        val audioRecord = AudioRecord(
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            minBuf * 2,
-        )
-
-        if (audioRecord.state != AudioRecord.STATE_INITIALIZED) {
-            audioRecord.release()
-            callbacks.onError("Could not access microphone.")
-            return@withContext
-        }
-
-        val stream = rec.createStream()
-        val buffer = ShortArray(1600) // 100ms chunks
-        val startMs = System.currentTimeMillis()
-        var lastPartial = ""
+        var audioRecord: AudioRecord? = null
+        var stream: com.k2fsa.sherpa.onnx.OnlineStream? = null
 
         try {
-            audioRecord.startRecording()
+            val minBuf = AudioRecord.getMinBufferSize(
+                SAMPLE_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+            )
+            val bufBytes = if (minBuf > 0) (minBuf * 2).coerceAtLeast(SAMPLE_RATE / 2) else SAMPLE_RATE
+
+            audioRecord = createAudioRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, bufBytes)
+                ?: createAudioRecord(MediaRecorder.AudioSource.MIC, bufBytes)
+
+            val activeRec = audioRecord
+            if (activeRec == null || activeRec.state != AudioRecord.STATE_INITIALIZED) {
+                withContext(Dispatchers.Main) {
+                    callbacks.onError("Could not access microphone. Check mic permission.")
+                }
+                return@withContext
+            }
+
+            stream = rec.createStream()
+            val activeStream = stream
+            val buffer = ShortArray(1600) // 100ms chunks
+            val startMs = System.currentTimeMillis()
+            var lastPartial = ""
+
+            activeRec.startRecording()
             while (currentCoroutineContext().isActive && !stopRequested) {
                 if (System.currentTimeMillis() - startMs > maxDurationMs) break
 
-                val read = audioRecord.read(buffer, 0, buffer.size)
-                if (read <= 0) continue
+                val read = activeRec.read(buffer, 0, buffer.size)
+                if (read <= 0) {
+                    delay(20)
+                    continue
+                }
 
                 var sumSq = 0.0
                 val floats = FloatArray(read) { i ->
@@ -138,40 +162,65 @@ class SherpaSttEngine(
                     v
                 }
                 val rms = sqrt(sumSq / read).toFloat().coerceIn(0f, 1f)
-                callbacks.onAmplitude((rms * 4.5f).coerceIn(0f, 1f))
+                val amp = (rms * 4.5f).coerceIn(0f, 1f)
+                withContext(Dispatchers.Main) { callbacks.onAmplitude(amp) }
 
-                stream.acceptWaveform(floats, SAMPLE_RATE)
-                while (rec.isReady(stream)) {
-                    rec.decode(stream)
+                activeStream.acceptWaveform(floats, SAMPLE_RATE)
+                while (rec.isReady(activeStream)) {
+                    rec.decode(activeStream)
                 }
 
-                val text = rec.getResult(stream).text.trim()
+                val text = rec.getResult(activeStream).text.trim()
                 if (text.isNotEmpty() && text != lastPartial) {
                     lastPartial = text
-                    callbacks.onPartialResult(text)
+                    withContext(Dispatchers.Main) { callbacks.onPartialResult(text) }
                 }
 
-                if (rec.isEndpoint(stream)) {
+                if (rec.isEndpoint(activeStream)) {
                     break
                 }
             }
 
-            stream.inputFinished()
-            while (rec.isReady(stream)) {
-                rec.decode(stream)
+            activeStream.inputFinished()
+            while (rec.isReady(activeStream)) {
+                rec.decode(activeStream)
             }
-            val finalText = rec.getResult(stream).text.trim().ifEmpty { lastPartial }
-            callbacks.onAmplitude(0f)
-            callbacks.onFinalResult(finalText)
-        } catch (e: Exception) {
-            Log.e(TAG, "STT capture failed", e)
-            callbacks.onError(e.message ?: "Speech recognition error")
+            val finalText = rec.getResult(activeStream).text.trim().ifEmpty { lastPartial }
+            withContext(Dispatchers.Main) {
+                callbacks.onAmplitude(0f)
+                callbacks.onFinalResult(finalText)
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "STT capture failed", t)
+            withContext(Dispatchers.Main) {
+                callbacks.onAmplitude(0f)
+                callbacks.onError(t.message ?: "Speech recognition error (${t::class.java.simpleName})")
+            }
         } finally {
-            runCatching { audioRecord.stop() }
-            runCatching { audioRecord.release() }
-            runCatching { stream.release() }
+            audioRecord?.let {
+                runCatching { it.stop() }
+                runCatching { it.release() }
+            }
+            stream?.let { runCatching { it.release() } }
         }
     }
+
+    @SuppressLint("MissingPermission")
+    private fun createAudioRecord(source: Int, bufferSize: Int): AudioRecord? = runCatching {
+        val rec = AudioRecord(
+            source,
+            SAMPLE_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            bufferSize,
+        )
+        if (rec.state == AudioRecord.STATE_INITIALIZED) {
+            rec
+        } else {
+            rec.release()
+            null
+        }
+    }.getOrNull()
 
     @Synchronized
     fun release() {

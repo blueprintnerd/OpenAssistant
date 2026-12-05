@@ -371,12 +371,13 @@ private fun SimpleHomeScreen(
                     onClick = {
                         if (!hasMicPermission) {
                             requestPermissions()
+                        } else {
+                            context.startActivity(
+                                Intent(context, AssistActivity::class.java).apply {
+                                    putExtra(AssistActivity.EXTRA_AUTO_LISTEN, true)
+                                }
+                            )
                         }
-                        context.startActivity(
-                            Intent(context, AssistActivity::class.java).apply {
-                                putExtra(AssistActivity.EXTRA_AUTO_LISTEN, true)
-                            }
-                        )
                     },
                     modifier = Modifier
                         .fillMaxWidth()

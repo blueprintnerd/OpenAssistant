@@ -90,7 +90,7 @@ class SherpaWakeWordEngine(
                 numThreads = 2,
                 debug = false,
                 provider = "cpu",
-                modelType = "zipformer2",
+                modelType = "",
             ),
             maxActivePaths = 4,
             keywordsFile = keywordsFile.absolutePath,
@@ -111,8 +111,8 @@ class SherpaWakeWordEngine(
                 runCaptureLoop(kws, s, isExternallyPaused, onWakeWordDetected)
             }
             true
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to initialize Sherpa KWS", e)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Failed to initialize Sherpa KWS", t)
             stop()
             false
         }
@@ -191,8 +191,8 @@ class SherpaWakeWordEngine(
                     delay(50)
                 }
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Wake word capture loop error", e)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Wake word capture loop error", t)
         } finally {
             audioRecord?.let {
                 runCatching { it.stop() }
